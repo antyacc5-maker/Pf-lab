@@ -17,6 +17,36 @@ const sha256 = async (value: string) => {
   const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 };
+const normalize = (value: unknown) => String(value ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const referenceFor = (name: string) => {
+  if (/\bpress\b.*\b(pecho|banca)\b|\bbench press\b/.test(name)) return { key: "pressMaxKg", label: "press banca" };
+  if (/\bremo inclinado\b|\bremo con barra\b|\bbarbell row\b/.test(name)) return { key: "rowMaxKg", label: "remo inclinado" };
+  if (/\bsentadilla\b|\bsquat\b/.test(name)) return { key: "squatMaxKg", label: "sentadilla" };
+  if (/\bpeso muerto\b|\bdeadlift\b/.test(name)) return { key: "deadliftMaxKg", label: "peso muerto" };
+  return null;
+};
+const withIndividualLoads = (routine: any, maxes: Record<string, unknown>) => {
+  const output = routine && typeof routine === "object" ? JSON.parse(JSON.stringify(routine)) : {};
+  for (const block of ["warm", "main"]) {
+    if (!Array.isArray(output[block])) continue;
+    output[block] = output[block].map((exercise: any) => {
+      const percentageText = `${exercise?.name ?? ""} ${exercise?.kg ?? ""}`;
+      const match = percentageText.match(/(\d{1,3}(?:[.,]\d+)?)\s*%/);
+      if (!match) return exercise;
+      const percentage = Number(match[1].replace(",", "."));
+      if (!Number.isFinite(percentage) || percentage <= 0 || percentage > 100) return exercise;
+      const reference = referenceFor(normalize(exercise?.name));
+      if (!reference) return { ...exercise, percentage, calculation_missing: true };
+      const base = Number(maxes?.[reference.key]);
+      if (!Number.isFinite(base) || base <= 0) {
+        return { ...exercise, percentage, base_label: reference.label, calculation_missing: true };
+      }
+      const prescribed = Math.round((base * percentage / 100) * 2) / 2;
+      return { ...exercise, percentage, base_kg: base, base_label: reference.label, calculated_kg: prescribed };
+    });
+  }
+  return output;
+};
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get("origin");
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(origin) });
@@ -31,7 +61,7 @@ Deno.serve(async (req: Request) => {
   try {
     const rosterUrl = new URL("/rest/v1/pflab_athletes", baseUrl);
     rosterUrl.search = new URLSearchParams({
-      select: "id",
+      select: "id,training_maxes",
       profile_key_hash: "eq." + await sha256(profilePath),
       is_active: "eq.true",
       limit: "1"
@@ -50,7 +80,12 @@ Deno.serve(async (req: Request) => {
     const routinesResponse = await fetch(routinesUrl, { headers });
     if (!routinesResponse.ok) return json({ error: "No se pudo cargar la rutina" }, 502, origin);
     const publications = await routinesResponse.json();
-    return json({ publications: Array.isArray(publications) ? publications : [] }, 200, origin);
+    const maxes = roster[0].training_maxes && typeof roster[0].training_maxes === "object" ? roster[0].training_maxes : {};
+    const tailored = Array.isArray(publications) ? publications.map((publication: any) => ({
+      ...publication,
+      routine: withIndividualLoads(publication.routine, maxes)
+    })) : [];
+    return json({ publications: tailored }, 200, origin);
   } catch {
     return json({ error: "No se pudo conectar con el servicio" }, 502, origin);
   }
